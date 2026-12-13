@@ -17,6 +17,10 @@ class Telegram:
             self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40))
         return self.session
 
+    async def close(self):
+        if self.session is not None and not self.session.closed:
+            await self.session.close()
+
     async def send(self, text, chat=None):
         chat = chat or cfg.tg_chat
         if not cfg.tg_token or not chat:
@@ -60,6 +64,10 @@ class Telegram:
                 s = await self._s()
                 async with s.get(f"{self.base}/getUpdates", params={"offset": self.offset, "timeout": 25}) as r:
                     data = await r.json()
+                if not data.get("ok", False):
+                    print("getUpdates error:", data.get("error_code"), data.get("description"))
+                    await asyncio.sleep(5)      # p. ej. 409 = otra instancia del bot usando el mismo token
+                    continue
                 for u in data.get("result", []):
                     self.offset = u["update_id"] + 1
                     m = u.get("message") or {}

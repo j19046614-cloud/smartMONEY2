@@ -41,12 +41,29 @@ def tick_size(m, ref):
 
 
 async def make_clients():
-    clients = {}
+    """Carga los exchanges uno a uno. Si uno falla (bloqueo geográfico, 403, timeout…) lo cierra bien
+    y sigue con los demás. Solo lanza error si NO queda ninguno."""
+    clients, errors = {}, []
     for name in cfg.exchanges:
-        ex = getattr(ccxt, name)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
-        await ex.load_markets()
-        clients[name] = ex
-        print(f"{name}: {len(ex.markets)} mercados cargados")
+        ex, ok = None, False
+        try:
+            ex = getattr(ccxt, name)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+            await retry(ex.load_markets)
+            clients[name] = ex
+            ok = True
+            print(f"{name}: {len(ex.markets)} mercados cargados")
+        except Exception as e:
+            msg = f"{name}: {type(e).__name__}: {str(e)[:200]}"
+            print("[make_clients]", msg)
+            errors.append(msg)
+        finally:
+            if ex is not None and not ok:      # también si se cancela a mitad: nunca dejar la sesión abierta
+                try:
+                    await ex.close()
+                except BaseException:
+                    pass
+    if not clients:
+        raise RuntimeError("Ningún exchange disponible\n" + "\n".join(errors))
     return clients
 
 
@@ -207,44 +224,66 @@ async def cycle(clients, sem, n):
 
 
 async def main():
-    clients = await make_clients()
+    # Si no hay ningún exchange accesible, avisa por Telegram y reintenta cada 60 s
+    # (en vez de morir y que Railway reinicie en bucle gastando crédito).
+    clients, warned = None, False
+    while clients is None:
+        try:
+            clients = await make_clients()
+        except Exception as e:
+            print("Arranque fallido:", e)
+            if not warned:
+                await tg.send(f"⚠️ <b>El bot no puede conectar con ningún exchange</b>\n<code>{str(e)[:900]}</code>\n"
+                              f"Reintento cada 60 s. Si es bloqueo geográfico, cambia la región del servicio en Railway.")
+                warned = True
+            await asyncio.sleep(60)
+
     sem = asyncio.Semaphore(cfg.concurrency)
     tf_s = list(clients.values())[0].parse_timeframe(cfg.timeframe)
-
-    async def on_cmd(cmd, chat):
-        if cmd in ("/stats", "/status"):
-            await tg.send(tracker.summary(), chat)
-        elif cmd == "/factores":
-            await tg.send(tracker.factors_report(), chat)
-        elif cmd == "/tp":
-            await tg.send(tracker.tp_report(), chat)
-        elif cmd == "/export" and chat == str(cfg.tg_chat):
-            await tg.send_file(tracker.path, chat)
-        elif cmd == "/start":
-            await tg.send("🤖 Bot activo. Comandos: /stats, /factores, /tp, /export", chat)
-
-    asyncio.create_task(tg.poll_commands(on_cmd))
-    await tg.send(f"🤖 <b>Bot iniciado</b>\nExchanges: {', '.join(NAMES.get(e, e) for e in clients)} · TF {cfg.timeframe}\n"
-                  f"Score mínimo: {cfg.min_score} · Aprendizaje: {'ON' if cfg.adaptive else 'OFF'} · "
-                  f"Coste: {cfg.cost_pct}% · SL mín.: {cfg.min_risk_pct}% · Máx {cfg.max_per_cycle}/ciclo\n"
-                  f"Datos en: {tracker.path}")
-    last_stats = time.time()
-    n = 0
+    poll = None
     try:
+        async def on_cmd(cmd, chat):
+            if cmd in ("/stats", "/status"):
+                await tg.send(tracker.summary(), chat)
+            elif cmd == "/factores":
+                await tg.send(tracker.factors_report(), chat)
+            elif cmd == "/tp":
+                await tg.send(tracker.tp_report(), chat)
+            elif cmd == "/export" and chat == str(cfg.tg_chat):
+                await tg.send_file(tracker.path, chat)
+            elif cmd == "/start":
+                await tg.send("🤖 Bot activo. Comandos: /stats, /factores, /tp, /export", chat)
+
+        poll = asyncio.create_task(tg.poll_commands(on_cmd))   # referencia guardada: evita que el GC la cancele
+        await tg.send(f"🤖 <b>Bot iniciado</b>\nExchanges: {', '.join(NAMES.get(e, e) for e in clients)} · TF {cfg.timeframe}\n"
+                      f"Score mínimo: {cfg.min_score} · Aprendizaje: {'ON' if cfg.adaptive else 'OFF'} · "
+                      f"Coste: {cfg.cost_pct}% · SL mín.: {cfg.min_risk_pct}% · Máx {cfg.max_per_cycle}/ciclo\n"
+                      f"Datos en: {tracker.path}")
+        last_stats = time.time()
+        n = 0
         while True:
             try:
                 await cycle(clients, sem, n)
             except Exception as e:
-                print("Error en ciclo:", e)
+                print("Error en ciclo:", type(e).__name__, e)
             n += 1
-            if time.time() - last_stats > cfg.stats_hours * 3600:
-                await tg.send(tracker.summary())
-                last_stats = time.time()
+            try:
+                if time.time() - last_stats > cfg.stats_hours * 3600:
+                    await tg.send(tracker.summary())
+                    last_stats = time.time()
+            except Exception as e:
+                print("Error en resumen:", type(e).__name__, e)
             now = time.time()
             await asyncio.sleep(max(5, (now // tf_s + 1) * tf_s + 3 - now))  # esperar al cierre de vela
     finally:
+        if poll:
+            poll.cancel()
         for ex in clients.values():
-            await ex.close()
+            try:
+                await ex.close()
+            except Exception:
+                pass
+        await tg.close()
 
 
 if __name__ == "__main__":
